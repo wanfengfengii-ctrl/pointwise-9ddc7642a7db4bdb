@@ -38,7 +38,7 @@ def complete_impression(db, value):
     paper = get_sheet(db, sheet)
     if paper is None:
         raise Problem('unknown_sheet', 404)
-    if paper['impression'] is not None:
+    if paper['impression'] is not None or paper['sealed_by'] is not None:
         raise Problem('sheet_sealed', 409)
     trial = get_latest_trial(db, sheet)
     if trial is None:

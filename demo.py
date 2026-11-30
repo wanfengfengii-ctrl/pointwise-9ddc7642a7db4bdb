@@ -117,7 +117,63 @@ def run_day(directory):
     }
 
 
+def run_transfer_day(directory):
+    """甲台暂扣实印载膜并把一条横带给乙台，乙台在未封接收纸上实转后签出。"""
+    from transfer_fixture import running_relay, seed, station_process
+    alpha_db = directory / 'alpha.sqlite3'
+    beta_db = directory / 'beta.sqlite3'
+    with running_relay() as to_alpha, running_relay() as to_beta:
+        with station_process(beta_db, 'B', to_beta, to_alpha) as beta:
+            with station_process(alpha_db, 'A', to_alpha, to_beta) as alpha:
+                with running(serve_source, directory / 'source.sqlite3') as source:
+                    seed(source, alpha, beta)
+                authorization = {'request': 'X', 'impression': 'IF', 'row': 0,
+                                 'start': 0, 'end': 3, 'receiver': 'B'}
+                accepted = alpha.post('/transfers', authorization)
+                check_equal(accepted, (202, {'transfer': 'X', 'state': 'pending'}),
+                            'TRANSFER_ACCEPTED_PENDING')
+            film = None
+            used = success(beta.post('/transfer-uses', {
+                'request': 'U1', 'transfer': 'X', 'sheet': 'T', 'at': [0, 0],
+            }))
+            check_equal(used['surface'], [['红', '黄', '蓝']], 'TRANSFER_SURFACE')
+            check_equal(used['cells'], [
+                {'from': [0, 0], 'to': [0, 0], 'color': '红'},
+                {'from': [2, 0], 'to': [2, 0], 'color': '蓝'},
+            ], 'TRANSFER_CELLS')
+            delivery = success(beta.post('/handover', {'request': 'HT', 'sheet': 'T'}))
+            check_equal(delivery['transfer'], used, 'TRANSFER_HANDOVER')
+            with station_process(alpha_db, 'A', to_alpha, to_beta) as alpha:
+                reconciled = success(alpha.get('/transfers/X'))
+                check_equal(reconciled, used, 'TRANSFER_RECONCILED')
+                blocked = alpha.post('/handover', {'request': 'HF', 'sheet': 'F'})
+                check_equal(blocked, (409, {'error': 'film_consumed'}),
+                            'TRANSFER_FILM_BLOCKED')
+                film = success(alpha.get('/impressions/IF'))
+    return {
+        'case_id': 'transfer',
+        'authorization': authorization,
+        'authorization_response': {'status': accepted[0], **accepted[1]},
+        'used': used,
+        'delivery': delivery,
+        'film': film,
+        'code_paths': ['transfer/alpha.py', 'transfer/beta.py', 'transfer/film.py',
+                       'transfer/model.py', 'handover/close.py', 'paper/register.py'],
+        'oracle': '原膜 F 实印为 [红,空,蓝]，乙纸 T 底印 [红,黄,绿]；整条横带落到 [0,0] 后 '
+                  '红与蓝为实转印，黄保留底印，得到 [红,黄,蓝]。实转后甲台不得再交 F。',
+    }
+
+
 if __name__ == '__main__':
     with TemporaryDirectory(prefix='print-workshop-demo-') as directory:
-        result = run_day(Path(directory))
-    print('POINTWISE_SCENARIO ' + json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+        base = Path(directory)
+        legacy_directory = base / 'legacy'
+        transfer_directory = base / 'transfer'
+        legacy_directory.mkdir()
+        transfer_directory.mkdir()
+        legacy = run_day(legacy_directory)
+        transfer = run_transfer_day(transfer_directory)
+    print('POINTWISE_SCENARIO ' + json.dumps(legacy, ensure_ascii=False,
+                                             separators=(',', ':')))
+    print('POINTWISE_TRANSFER ' + json.dumps(transfer, ensure_ascii=False,
+                                             separators=(',', ':')))

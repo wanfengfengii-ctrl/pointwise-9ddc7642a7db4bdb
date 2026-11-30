@@ -14,6 +14,13 @@ from threading import Lock, Thread
 from demo import Client, check_equal, success
 
 
+def pending(response):
+    status, value = response
+    if status != 202:
+        raise AssertionError(f"HTTP {status}: {value}")
+    return value
+
+
 @contextmanager
 def service_process(module, database, settings=None):
     environment = os.environ.copy()
@@ -195,6 +202,60 @@ def check_fixture(directory):
         return {"alpha": film, "beta": printed, "beta_handover": delivery}
 
 
+def check_transfer(directory):
+    alpha_db = directory / "alpha.sqlite3"
+    beta_db = directory / "beta.sqlite3"
+    with running_relay() as to_alpha, running_relay() as to_beta:
+        with station_process(beta_db, "B", to_beta, to_alpha) as beta:
+            with station_process(alpha_db, "A", to_alpha, to_beta) as alpha:
+                with service_process("issue.source_http", directory / "issue.sqlite3") as source:
+                    seed(source, alpha, beta)
+                authorization = {"request": "X", "impression": "IF", "row": 0,
+                                 "start": 0, "end": 3, "receiver": "B"}
+                check_equal(pending(alpha.post("/transfers", authorization)),
+                            {"transfer": "X", "state": "pending"}, "ALPHA_ACCEPTED")
+            # A is now down; B uses the authorization but its reply is withheld.
+            use = {"request": "U1", "transfer": "X", "sheet": "T", "at": [0, 0]}
+            to_alpha.point_to(None)
+            to_beta.lose_next_reply("POST", "/transfer-uses")
+            try:
+                Client(to_beta.server_port).post("/transfer-uses", use)
+            except RemoteDisconnected:
+                pass
+            else:
+                raise AssertionError("The relay did not withhold the transfer reply")
+            if to_beta.dropped is None:
+                raise AssertionError("No transfer response was recorded")
+            check_equal(to_beta.dropped[4], 200, "TRANSFER_COMMITTED_BEFORE_REPLY_LOSS")
+            used = json.loads(to_beta.dropped[5])
+            check_equal(success(beta.post("/transfer-uses", use)), used, "BETA_USE_REPLAY")
+            check_equal(used["state"], "used", "BETA_USED")
+            check_equal(used["surface"], [["红", "黄", "蓝"]], "BETA_TRANSFER_SURFACE")
+            check_equal(used["cells"], [
+                {"from": [0, 0], "to": [0, 0], "color": "红"},
+                {"from": [2, 0], "to": [2, 0], "color": "蓝"},
+            ], "BETA_TRANSFER_CELLS")
+            check_equal(success(beta.get("/transfer-decisions/X")), used, "BETA_DECISION_READBACK")
+            transfer_delivery = success(beta.post("/handover",
+                                                  {"request": "HT", "sheet": "T"}))
+            check_equal(transfer_delivery["surface"], used["surface"], "BETA_TRANSFER_HANDOVER")
+            check_equal(transfer_delivery["transfer"], used, "BETA_HANDOVER_TRANSFER")
+            with station_process(alpha_db, "A", to_alpha, to_beta) as alpha:
+                # A reconnects and learns the film was used; it can never be delivered.
+                check_equal(success(alpha.get("/transfers/X")), used, "ALPHA_RECONCILED")
+                check_equal(alpha.post("/handover", {"request": "HF", "sheet": "F"})[1],
+                            {"error": "film_consumed"}, "FILM_NOT_DELIVERABLE")
+                check_equal(success(alpha.get("/impressions/IF"))["surface"],
+                            [["红", None, "蓝"]], "ALPHA_FILM_READABLE")
+        return {"authorization": authorization, "used": used,
+                "beta_delivery": transfer_delivery}
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="print-transfer-fixture-") as directory:
-        print("WORKSHOP_V1 " + json.dumps(check_fixture(Path(directory)), ensure_ascii=False))
+        base = Path(directory)
+        (base / "legacy").mkdir()
+        (base / "transfer").mkdir()
+        result = {"legacy": check_fixture(base / "legacy"),
+                  "transfer": check_transfer(base / "transfer")}
+        print("WORKSHOP_V1 " + json.dumps(result, ensure_ascii=False))

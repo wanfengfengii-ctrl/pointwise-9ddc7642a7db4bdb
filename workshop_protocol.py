@@ -13,6 +13,13 @@ class Problem(Exception):
         self.status = status
 
 
+class Pending:
+    """A successful result that is not final yet and must be reported as 202."""
+
+    def __init__(self, body):
+        self.body = body
+
+
 def fields(value, required, optional=()):
     if not isinstance(value, dict):
         raise Problem('invalid_fields')
@@ -129,7 +136,10 @@ class JsonHandler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             status, result = 500, {'error': 'storage_failure'}
         else:
-            status = 200
+            if isinstance(result, Pending):
+                status, result = 202, result.body
+            else:
+                status = 200
         data = json_text(result).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
